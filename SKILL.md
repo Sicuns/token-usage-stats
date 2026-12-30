@@ -72,7 +72,7 @@ agent_created: true
 
 ## 区间模型价格与命中率
 
-`--price` 按所选日期区间（默认近 30 日，可用 `--days` 调整）汇总每个模型：
+`--price` 按所选日期区间（默认近 30 日，可用 `--days` 调整）汇总每个模型，只统计 WorkBuddy 与 WorkBuddy-ai 两个版本，其余平台不计入：
 
 - 命中、未命中、输出（万为单位）与命中率。
 - 每百万 token 积分：内置 deepseek-v4.1-flash 2.91、minimax-m4 17.09、step-5 21.27、glm-5.4 44.76 四个同命中率基准，其余模型按区间实际积分÷Token 回退。

@@ -83,6 +83,8 @@ PRICE_PER_MILLION = {
     'glm-5.4': 44.76,
 }
 PRICE_BASE_MODEL = 'deepseek-v4.1-flash'
+# 价格视图只统计两个 WorkBuddy 版本（有真实扣费积分），其余平台不计入
+PRICE_SOURCE_IDS = ('workbuddy', 'workbuddy_ai')
 
 # 通用解析器识别的字段（按优先级）
 USAGE_IN = ('input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens')
@@ -1160,8 +1162,9 @@ def price_rows(merged, days):
     return rows, pct(tot_hit, tot_inp)
 
 
-def print_price(merged, days):
-    """区间模型价格与命中率：命中、未命中、输出、命中率、每百万 token 积分与倍率。"""
+def print_price(data, days):
+    """区间模型价格与命中率：只统计 WorkBuddy 与 WorkBuddy-ai 两个版本。"""
+    merged = merge(data, PRICE_SOURCE_IDS)
     rows, hit_rate = price_rows(merged, days)
     lo, hi = min(days), max(days)
     print("\n【区间模型价格与命中率 · %s ~ %s】" % (lo, hi))
@@ -1179,7 +1182,7 @@ def print_price(merged, days):
     print("-" * sum(COLS_P))
     print("  区间整体命中率 %s；分/百万为同一命中率下的积分单价，倍率以 %s 为 1.0。"
           % (hit_rate, PRICE_BASE_MODEL))
-    print("  未列入基准表的模型按区间实际积分/Token 回退，无积分的平台显示“—”。")
+    print("  仅统计 WorkBuddy 与 WorkBuddy-ai；未列入基准表的模型按区间实际积分/Token 回退。")
 
 
 def print_by_source(data, sources, days):
@@ -1344,7 +1347,7 @@ def menu(sources, data, tz):
             print_scan(sources, data)
         elif ch == '8':
             days30, _ = date_list(30, tz)
-            print_price(merge(data), days30)
+            print_price(data, days30)
         else:
             print("  无效选项。")
 
@@ -1398,11 +1401,15 @@ def main():
         want = set(x.strip() for x in args.only.split(',') if x.strip())
         skip.update(s['id'] for s in SOURCES if s['id'] not in want)
 
+    to_menu = args.menu or (len(sys.argv) == 1 and sys.stdin.isatty()
+                            and sys.stdout.isatty())
+    if args.price and not to_menu:
+        # 价格视图只看两个 WorkBuddy 版本，其余平台不必扫描
+        skip.update(s['id'] for s in SOURCES if s['id'] not in PRICE_SOURCE_IDS)
+
     sources = detect(paths, skip)
 
     span = args.days if args.days else (30 if args.price else 7)
-    to_menu = args.menu or (len(sys.argv) == 1 and sys.stdin.isatty()
-                            and sys.stdout.isatty())
     if to_menu:
         span = max(span, 30)     # 菜单里要看近 30 日与价格视图
     days, today = date_list(span, args.tz)
@@ -1442,7 +1449,7 @@ def main():
         return 0
 
     if args.price:
-        print_price(merge(data), days)
+        print_price(data, days)
         return 0
 
     if args.json:
