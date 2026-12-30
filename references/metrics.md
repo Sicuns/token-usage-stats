@@ -80,7 +80,7 @@ deepseek 系列正好 0.5 左右，说明服务端在返回 `credit` 时已经�
 ### 百度搭子（DuMate）
 - 数据在客户端目录 `qianfan_desk_xdg/*/data/opencode/opencode.db`（SQLite，只读打开），`message` 表每行一条消息的 JSON。
 - 只取 `role == "assistant"` 的行，用量在 `tokens` 字段：`input`、`output`（已含 reasoning）、`cache.read`（命中）、`cache.write`；`total` 缺省时按 input + cache.read + output 补。
-- 资源点（积分）不在本地库里，只有加 `--dumate-credits` 时才用本机登录 cookie 调官方按天接口补取；模型名前缀为「搭子·」。
+- 资源点（积分）不在本地库里，只有加 `--dumate-credits` 时才用本机登录 cookie 调官方按天接口补取；模型名前缀为“搭子·”。
 
 ### Claude Code / 通用解析器
 - 记录结构 `{type, timestamp, message}`，`type == "assistant"` 且 `message.usage` 存在时计入。
@@ -102,3 +102,16 @@ deepseek 系列正好 0.5 左右，说明服务端在返回 `credit` 时已经�
 3. **时间戳有时区**：带 `Z` 的是 UTC，无标记的按本地；本工具统一转成 `--tz` 指定时区后再判断峰谷，跨时区使用时务必调整。
 4. **数字会随时间上涨**：当前对话也在实时写日志，同一天连续运行结果会小幅变化。
 5. **控制台中文对不齐**：Python 的 `%s` 按字符数补齐，中文占两个显示列。本工具用 `unicodedata.east_asian_width` 按显示宽度补齐。
+
+## 七、按天缓存
+
+从 v1.3.0 开始，统计结果按“平台→日期”持久化到 `~/.cache/ai_usage_stats_daily.json`。
+
+- 缓存内容是聚合后的 Token、积分、命中、峰谷分量、模型与会话统计，不包含对话正文。
+- 历史日期视为已完成统计，直接复用；当天每次运行都重新计算，以包含持续写入的新请求。
+- 查询范围内缺失的日期会补算；空日期也写入缓存，避免重复扫描。
+- 数据源路径、时区或百度搭子资源点开关变化时，对应缓存自动失效。
+- `--full` 强制重算所选日期并更新缓存；`--no-cache` 单次绕过持久缓存。
+- `--scan` 用于诊断全部历史记录，不读取、也不写入按天缓存。
+
+缓存文件损坏时脚本自动重建。删除缓存文件不会影响原始日志，下次运行会按所选日期重新生成。

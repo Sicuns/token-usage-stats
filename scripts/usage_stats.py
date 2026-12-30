@@ -19,7 +19,8 @@
     python usage_stats.py --json              # 机器可读
     python usage_stats.py --interactive       # 表后循环下钻（回车看今日，x 退出）
     python usage_stats.py --only workbuddy,codex
-    python usage_stats.py --full              # 忽略 mtime 预筛，扫描全部历史文件
+    python usage_stats.py --full              # 强制重算所选日期并更新缓存，不做 mtime 预筛
+    python usage_stats.py --no-cache          # 本次不使用按天持久缓存
     python usage_stats.py --dumate-credits    # 联网补取百度搭子的官方资源点（积分）
 
 口径
@@ -48,8 +49,12 @@ import sys
 import time
 import unicodedata
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 WEEK = ['一', '二', '三', '四', '五', '六', '日']
+
+# 按天持久缓存：历史日期复用，当天每次刷新；--full 可强制重算所选日期
+DAILY_CACHE_PATH = os.path.join(os.path.expanduser('~'), '.cache', 'ai_usage_stats_daily.json')
+DAILY_CACHE_VERSION = 1
 
 # 百度搭子客户端数据目录与资源点缓存（Windows）
 DUMATE_DIR = os.path.join(os.path.expanduser('~'), 'AppData', 'Roaming', 'qianfan-desktop-app')
@@ -246,6 +251,78 @@ def acc(day, d, dt, tok, inp, hit, out, wrt, cr, mdl, sid):
     r['mhit'][mdl] += hit
 
 
+# ---------------------------------------------------------------- 按天缓存
+
+def _encode_day(row):
+    """单日聚合转 JSON；None 表示已扫描但当天无记录。"""
+    if row is None:
+        return None
+    out = {}
+    for key, value in row.items():
+        if key == 'sess':
+            out[key] = sorted(value)
+        elif key in ('models', 'mcredit', 'mhit', 'minp'):
+            out[key] = [[k, v] for k, v in value.items()]
+        else:
+            out[key] = value
+    return out
+
+
+def _decode_day(saved):
+    if saved is None:
+        return None
+    row = blank_day()
+    for key, value in saved.items():
+        if key == 'sess':
+            row[key] = set(value)
+        elif key in ('models', 'mcredit', 'mhit', 'minp'):
+            row[key] = collections.Counter({k: v for k, v in value})
+        else:
+            row[key] = value
+    return row
+
+
+def load_daily_cache(tz):
+    """读取缓存；时区或版本不一致时整体重建。"""
+    empty = {'version': DAILY_CACHE_VERSION, 'tz': tz, 'sources': {}}
+    try:
+        with open(DAILY_CACHE_PATH, encoding='utf-8') as fh:
+            cache = json.load(fh)
+        if (cache.get('version') != DAILY_CACHE_VERSION
+                or cache.get('tz') != tz
+                or not isinstance(cache.get('sources'), dict)):
+            return empty
+        return cache
+    except FileNotFoundError:
+        return empty
+    except Exception:
+        return empty
+
+
+def save_daily_cache(cache):
+    try:
+        os.makedirs(os.path.dirname(DAILY_CACHE_PATH), exist_ok=True)
+        tmp_path = DAILY_CACHE_PATH + '.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as fh:
+            json.dump(cache, fh, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp_path, DAILY_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _source_cache(cache, source, tz, dumate_credits):
+    """路径或资源点开关变化时，只废弃该平台的缓存。"""
+    entry = cache['sources'].get(source['id'])
+    meta = {'root': source['root']}
+    if source.get('kind') == 'dumate':
+        meta['dumate_credits'] = bool(dumate_credits)
+    if (not isinstance(entry, dict) or entry.get('meta') != meta
+            or not isinstance(entry.get('days'), dict)):
+        entry = {'meta': meta, 'days': {}}
+        cache['sources'][source['id']] = entry
+    return entry
+
+
 # ---------------------------------------------------------------- 文件遍历
 
 def iter_files(root, cutoff=None):
@@ -270,7 +347,7 @@ def iter_files(root, cutoff=None):
 
 # ---------------------------------------------------------------- 精确解析器
 
-def collect_workbuddy(root, tz, cutoff=None):
+def collect_workbuddy(root, tz, cutoff=None, allowed_dates=None):
     """WorkBuddy：providerData.rawUsage（含 credit 实扣积分）。"""
     day = collections.defaultdict(blank_day)
     files = iter_files(root, cutoff)
@@ -315,11 +392,14 @@ def collect_workbuddy(root, tz, cutoff=None):
                 mdl = (pd.get('model') or pd.get('requestModelId')
                        or pd.get('requestModelName') or 'unknown')
                 dt = to_dt(ts, tz)
-                acc(day, dt.strftime('%Y-%m-%d'), dt, int(tt), inp, hit, out, wrt, cr, mdl, sid)
+                d = dt.strftime('%Y-%m-%d')
+                if allowed_dates is not None and d not in allowed_dates:
+                    continue
+                acc(day, d, dt, int(tt), inp, hit, out, wrt, cr, mdl, sid)
     return day, len(files)
 
 
-def collect_codex(root, tz, cutoff=None):
+def collect_codex(root, tz, cutoff=None, allowed_dates=None):
     """Codex CLI：token_count 事件按 last_token_usage 增量累加。"""
     day = collections.defaultdict(blank_day)
     if not root or not os.path.isdir(root):
@@ -359,7 +439,10 @@ def collect_codex(root, tz, cutoff=None):
                 tok = int(lu.get('total_tokens') or 0) or (inp + out)
                 mdl = lu.get('model') or 'codex'
                 dt = to_dt(ts, tz)
-                acc(day, dt.strftime('%Y-%m-%d'), dt, tok, inp, hit, out, wrt, 0.0, mdl, sid)
+                d = dt.strftime('%Y-%m-%d')
+                if allowed_dates is not None and d not in allowed_dates:
+                    continue
+                acc(day, d, dt, tok, inp, hit, out, wrt, 0.0, mdl, sid)
     return day, len(files)
 
 
@@ -544,7 +627,7 @@ def _dumate_label(mkey, is_gui, omods):
     return '搭子·' + mkey
 
 
-def collect_dumate(root, tz, cutoff=None, credits=False):
+def collect_dumate(root, tz, cutoff=None, credits=False, allowed_dates=None):
     """百度搭子：token 取本地 opencode.db 里 assistant 消息的 tokens 字段；
     资源点（积分）仅在 credits=True 时调官方按天接口，否则只统计 token。"""
     day = collections.defaultdict(blank_day)
@@ -583,11 +666,17 @@ def collect_dumate(root, tz, cutoff=None, credits=False):
 
     by_day = collections.defaultdict(list)
     for r in rows:
-        by_day[to_dt(r[0], tz).strftime('%Y-%m-%d')].append(r)
+        d = to_dt(r[0], tz).strftime('%Y-%m-%d')
+        if allowed_dates is not None and d not in allowed_dates:
+            continue
+        by_day[d].append(r)
     need_dates = set(by_day)
     if credits:
-        t = today_in(tz)
-        need_dates |= {(t - datetime.timedelta(days=i)).strftime('%Y-%m-%d') for i in range(7)}
+        if allowed_dates is None:
+            t = today_in(tz)
+            need_dates |= {(t - datetime.timedelta(days=i)).strftime('%Y-%m-%d') for i in range(7)}
+        else:
+            need_dates |= set(allowed_dates)
         official = _dumate_official_daily(root, need_dates, tz)
     else:
         official = {}
@@ -686,7 +775,7 @@ def _usage_nums(u):
     return tok, inp, hit, out, wrt
 
 
-def collect_generic(root, tz, cutoff=None):
+def collect_generic(root, tz, cutoff=None, allowed_dates=None):
     """通用解析器：不认工具名，只认 JSON 里的 usage 结构。"""
     day = collections.defaultdict(blank_day)
     if not root or not os.path.isdir(root):
@@ -711,7 +800,10 @@ def collect_generic(root, tz, cutoff=None):
         if tok <= 0:
             return
         dt = to_dt(ts, tz)
-        acc(day, dt.strftime('%Y-%m-%d'), dt, tok, inp, hit, out, wrt, 0.0, mdl, sid)
+        d = dt.strftime('%Y-%m-%d')
+        if allowed_dates is not None and d not in allowed_dates:
+            return
+        acc(day, d, dt, tok, inp, hit, out, wrt, 0.0, mdl, sid)
 
     for fp in files:
         sid = os.path.splitext(os.path.basename(fp))[0]
@@ -813,16 +905,57 @@ def detect(paths, skip):
     return out
 
 
-def load_all(sources, tz, cutoff=None, dumate_credits=False):
+def load_all(sources, tz, cutoff=None, dumate_credits=False, allowed_dates=None,
+             daily_cache=None, force=False):
+    """加载所选日期；有持久缓存时，每个平台只重算当天和缺失日期。"""
     data = {}
     for s in sources:
         if not s['ok']:
             data[s['id']] = collections.defaultdict(blank_day)
             continue
-        if s['kind'] == 'dumate':
-            data[s['id']] = collect_dumate(s['root'], tz, cutoff, dumate_credits)[0]
+        entry = _source_cache(daily_cache, s, tz, dumate_credits) if daily_cache is not None else None
+        needed = set(allowed_dates or ()) if allowed_dates is not None else None
+        if entry is not None and needed is None:
+            entry = None
+        if entry is not None:
+            today_str = today_in(tz).strftime('%Y-%m-%d')
+            needed = {d for d in needed
+                      if force or d == today_str or d not in entry['days']}
+            if not needed:
+                day = collections.defaultdict(blank_day)
+                for d in allowed_dates:
+                    row = _decode_day(entry['days'].get(d))
+                    if row is not None:
+                        day[d] = row
+                data[s['id']] = day
+                continue
+            source_cutoff = cutoff
+            if source_cutoff is not None:
+                oldest = datetime.datetime.strptime(min(needed), '%Y-%m-%d').date()
+                span = max(3, (today_in(tz) - oldest).days + 3)
+                source_cutoff = time.time() - span * 86400
         else:
-            data[s['id']] = PARSERS[s['kind']](s['root'], tz, cutoff)[0]
+            source_cutoff = cutoff
+
+        if s['kind'] == 'dumate':
+            collected = collect_dumate(s['root'], tz, source_cutoff, dumate_credits,
+                                       allowed_dates=needed)[0]
+        else:
+            collected = PARSERS[s['kind']](s['root'], tz, source_cutoff,
+                                           allowed_dates=needed)[0]
+        if entry is None:
+            data[s['id']] = collected
+            continue
+        for d in needed:
+            entry['days'][d] = _encode_day(collected.get(d))
+        day = collections.defaultdict(blank_day)
+        for d in allowed_dates:
+            row = _decode_day(entry['days'].get(d))
+            if row is not None:
+                day[d] = row
+        data[s['id']] = day
+    if daily_cache is not None:
+        save_daily_cache(daily_cache)
     return data
 
 
@@ -874,6 +1007,23 @@ def today_in(tz):
 def date_list(days, tz):
     t = today_in(tz)
     return [(t - datetime.timedelta(days=i)).strftime('%Y-%m-%d') for i in range(days)], t
+
+
+def normalize_date(q, today):
+    q = q.strip()
+    if q.lower() == 'today':
+        return today.strftime('%Y-%m-%d')
+    if len(q) == 4 and q.isdigit():
+        return '%s-%s-%s' % (today.year, q[:2], q[2:])
+    return q
+
+
+def valid_date(d):
+    try:
+        datetime.datetime.strptime(d, '%Y-%m-%d')
+        return True
+    except Exception:
+        return False
 
 
 def build_rows(merged, days):
@@ -1022,7 +1172,7 @@ def print_scan(sources, data):
               + pad(s['files'] if s['ok'] else "—", COLS_S[2])
               + pad(rec if s['ok'] else "—", COLS_S[3])
               + pad(fmt(tok), COLS_S[4]) + "  " + pad(state, COLS_S[5], False))
-    print("\n  「无用量记录」= 目录存在但日志里没有 token 字段（该工具不记录用量），属正常。")
+    print("\n  “无用量记录”= 目录存在但日志里没有 token 字段（该工具不记录用量），属正常。")
     print("  新增平台：在该文件 SOURCES 里加一行 id/name/path，kind 用 generic 即可。")
 
 
@@ -1100,11 +1250,7 @@ def menu(sources, data, tz):
         elif ch == '5':
             q = input("  日期（today / 1023 / 2025-03-13）> ").strip()
             _, t = date_list(1, tz)
-            if q.lower() == 'today':
-                q = t.strftime('%Y-%m-%d')
-            elif len(q) == 4:
-                q = '%s-%s-%s' % (t.year, q[:2], q[2:])
-            print_models(merge(data), q)
+            print_models(merge(data), normalize_date(q, t))
         elif ch == '6':
             days, _ = date_list(7, tz)
             path = os.path.join(os.getcwd(), 'ai-usage-%s.json'
@@ -1134,7 +1280,8 @@ def main():
     ap.add_argument('--json', action='store_true', help='输出 JSON')
     ap.add_argument('--interactive', action='store_true', help='循环下钻（回车看今日，x 退出）')
     ap.add_argument('--menu', action='store_true', help='强制进入交互菜单')
-    ap.add_argument('--full', action='store_true', help='不做 mtime 预筛，扫描全部历史')
+    ap.add_argument('--full', action='store_true', help='强制重算所选日期并更新缓存，不做 mtime 预筛')
+    ap.add_argument('--no-cache', action='store_true', help='本次不读取、不写入按天持久缓存')
     ap.add_argument('--only', help='只统计指定平台，逗号分隔')
     ap.add_argument('--exclude', help='排除指定平台，逗号分隔')
     ap.add_argument('--config', help='配置文件路径，默认 ~/.ai-usage-stats.json')
@@ -1169,20 +1316,25 @@ def main():
 
     sources = detect(paths, skip)
 
-    # mtime 预筛：多留 3 天冗余，避免跨时区/长会话截断
-    cutoff = None
-    if not args.full and not args.scan:
-        span = args.days + 3
-        if args.date and args.date.lower() != 'today' and len(args.date) == 10:
-            try:
-                d0 = datetime.datetime.strptime(args.date, '%Y-%m-%d').date()
-                span = max(span, (today_in(args.tz) - d0).days + 3)
-            except Exception:
-                pass
-        cutoff = time.time() - span * 86400
-
-    data = load_all(sources, args.tz, cutoff, args.dumate_credits)
     days, today = date_list(args.days, args.tz)
+    requested_dates = set(days)
+    target_date = None
+    if args.date:
+        target_date = normalize_date(args.date, today)
+        if valid_date(target_date):
+            requested_dates.add(target_date)
+
+    if args.scan:
+        # 诊断需要看全部历史记录，不使用按天缓存
+        data = load_all(sources, args.tz, None, args.dumate_credits)
+    else:
+        cutoff = None
+        if not args.full:
+            oldest = datetime.datetime.strptime(min(requested_dates), '%Y-%m-%d').date()
+            cutoff = time.time() - max(3, (today - oldest).days + 3) * 86400
+        cache = None if args.no_cache else load_daily_cache(args.tz)
+        data = load_all(sources, args.tz, cutoff, args.dumate_credits,
+                        allowed_dates=requested_dates, daily_cache=cache, force=args.full)
 
     if args.menu:
         menu(sources, data, args.tz)
@@ -1193,12 +1345,7 @@ def main():
         return 0
 
     if args.date:
-        q = args.date.strip()
-        if q.lower() == 'today':
-            q = days[0]
-        elif len(q) == 4:
-            q = '%s-%s-%s' % (today.year, q[:2], q[2:])
-        print_models(merge(data), q)
+        print_models(merge(data), target_date)
         return 0
 
     if args.by_source:
@@ -1228,9 +1375,7 @@ def main():
             if not q:
                 print_models(merged, days[0])
                 continue
-            if len(q) == 4:
-                q = '%s-%s-%s' % (today.year, q[:2], q[2:])
-            print_models(merged, q)
+            print_models(merged, normalize_date(q, today))
     return 0
 
 
