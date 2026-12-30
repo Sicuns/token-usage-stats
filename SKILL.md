@@ -1,12 +1,12 @@
 ---
 slug: sicuns-token-usage-stats
 displayName: 积分转 Token 用量
-version: 1.1.0
+version: 1.2.0
 summary: 统计本机 AI 编码工具的 token 用量与积分消耗，算出花了多少钱、缓存命中率多少、高峰与非高峰各占几成，支持按模型、平台、日期下钻，可用于成本审计与模型选型对比
 license: MIT
 tags: [token, 用量统计, 积分, 花费, 成本, 缓存命中率, 模型对比, 成本审计]
 name: token-usage-stats
-description: 统计本机 AI 编码工具的 token 用量、真实积分消耗、缓存命中率与高峰/非高峰花费（支持 WorkBuddy、Codex CLI、Claude Code、QoderWork、Gemini CLI 等，其余工具走通用解析）。当用户询问“我用了多少 token”“这个月消耗多少积分”“花了多少钱”“哪个模型最烧钱”“缓存命中率多少”“各平台用量对比”时使用；也可用于成本审计与模型选型建议。
+description: 统计本机 AI 编码工具的 token 用量、真实积分消耗、缓存命中率与高峰/非高峰花费（支持 WorkBuddy、WorkBuddy-ai、Codex CLI、百度搭子、Claude Code、QoderWork、Gemini CLI 等，其余工具走通用解析）。当用户询问“我用了多少 token”“这个月消耗多少积分”“花了多少钱”“哪个模型最烧钱”“缓存命中率多少”“各平台用量对比”时使用；也可用于成本审计与模型选型建议。
 agent_created: true
 ---
 
@@ -14,7 +14,7 @@ agent_created: true
 
 读取本机各 AI 编码工具留下的日志，输出真实 token、真实积分、缓存命中率与峰谷折算金额，并支持按平台、按模型、按日期下钻。
 
-零第三方依赖（Python 3.8+ 标准库），不联网，数据不出本机。
+零第三方依赖（Python 3.8+ 标准库），默认不联网，数据不出本机。只有显式加 `--dumate-credits` 时才会请求百度搭子官方接口补取资源点，用户没有明确要求时不要加这个参数。
 
 ## 何时使用
 
@@ -72,7 +72,9 @@ agent_created: true
 | 平台 | 默认路径 | 解析方式 |
 |---|---|---|
 | WorkBuddy | `~/.workbuddy/projects` | 精确解析，取 `providerData.rawUsage.credit` 实扣积分 |
+| WorkBuddy-ai | `~/.workbuddy-ai/projects` | 同上（国际版客户端） |
 | Codex CLI | `~/.codex/sessions` | 精确解析，按 `last_token_usage` 增量累加 |
+| 百度搭子 | `~/AppData/Roaming/qianfan-desktop-app` | 精确解析本地 `opencode.db`；资源点需 `--dumate-credits` |
 | Claude Code | `~/.claude/projects` | 通用解析 |
 | QoderWork / Qoder | `~/.qoderworkcn/projects`、`~/.qoder/projects` | 通用解析 |
 | Gemini CLI | `~/.gemini/tmp` | 通用解析 |
@@ -93,6 +95,7 @@ agent_created: true
 
 ## 注意
 
+- 百度搭子默认只有 token、积分为 0，这是设计如此，不是解析失败；要积分必须加 `--dumate-credits`，且本机客户端需处于登录状态。
 - Codex CLI 的 `token_count` 事件必须取 `last_token_usage`（增量），用 `total_token_usage` 会重复累加。
 - Claude Code / Anthropic 系日志的 `input_tokens` **不含**缓存，总输入需加上 `cache_read_input_tokens` 与 `cache_creation_input_tokens`；OpenAI 系的 `prompt_tokens` 已含缓存。通用解析器靠是否存在 `cache_*` 字段自动区分，改动时勿破坏这个判断。
 - 不同模型单价差异极大（实测 glm-5.3 约为 deepseek-v4.1-flash 的 38 倍），token 多不等于烧钱，汇报时应同时给出积分而非只看 token。

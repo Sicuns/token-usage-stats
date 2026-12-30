@@ -77,6 +77,11 @@ deepseek 系列正好 0.5 左右，说明服务端在返回 `credit` 时已经�
 - 字段：`input_tokens`（含 cached）、`cached_input_tokens`、`cache_write_input_tokens`、`output_tokens`、`reasoning_output_tokens`。
 - 模型名通常不落盘，统一归为 `gpt-5-codex`。
 
+### 百度搭子（DuMate）
+- 数据在客户端目录 `qianfan_desk_xdg/*/data/opencode/opencode.db`（SQLite，只读打开），`message` 表每行一条消息的 JSON。
+- 只取 `role == "assistant"` 的行，用量在 `tokens` 字段：`input`、`output`（已含 reasoning）、`cache.read`（命中）、`cache.write`；`total` 缺省时按 input + cache.read + output 补。
+- 资源点（积分）不在本地库里，只有加 `--dumate-credits` 时才用本机登录 cookie 调官方按天接口补取；模型名前缀为「搭子·」。
+
 ### Claude Code / 通用解析器
 - 记录结构 `{type, timestamp, message}`，`type == "assistant"` 且 `message.usage` 存在时计入。
 - 字段：`input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens`、`output_tokens`。

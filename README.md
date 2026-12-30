@@ -2,7 +2,7 @@
 
 一份脚本，统计本机所有 AI 编码工具的 token 用量、真实积分与缓存命中率。
 
-零第三方依赖（Python 3.8+ 标准库）、不联网、数据不出本机。双击即可看，也能被 AI Agent 直接调用。
+零第三方依赖（Python 3.8+ 标准库）、默认不联网、数据不出本机。双击即可看，也能被 AI Agent 直接调用。
 
 下面的输出是**虚构示例**，用来说明输出长什么样：
 
@@ -66,6 +66,7 @@ QoderWork         ~/.qoderworkcn/projects              64        0           —
 | 只看某几个平台 | `--only workbuddy,codex` |
 | 表后循环下钻 | `--interactive`（回车看今日，x 退出） |
 | 忽略时间预筛、扫全部历史 | `--full` |
+| 联网补取百度搭子资源点 | `--dumate-credits`（默认关闭） |
 
 不带参数直接运行且当前是终端时，会进交互菜单。
 
@@ -74,7 +75,9 @@ QoderWork         ~/.qoderworkcn/projects              64        0           —
 | 平台 | 默认路径 | 解析方式 |
 |---|---|---|
 | WorkBuddy | `~/.workbuddy/projects` | 精确解析，可拿到**真实扣费积分** |
+| WorkBuddy-ai | `~/.workbuddy-ai/projects` | 同上（国际版客户端） |
 | Codex CLI | `~/.codex/sessions` | 精确解析，按增量累加 |
+| 百度搭子 | `~/AppData/Roaming/qianfan-desktop-app` | 精确解析本地 `opencode.db`，token 默认有；资源点需 `--dumate-credits` |
 | Claude Code | `~/.claude/projects` | 通用解析 |
 | QoderWork / Qoder | `~/.qoderworkcn/projects`、`~/.qoder/projects` | 通用解析 |
 | Gemini CLI | `~/.gemini/tmp` | 通用解析 |
@@ -151,7 +154,7 @@ deepseek 系列正好是 5 折，说明服务端已经算过峰谷了。**再乘
 
 ## 合规与隐私
 
-- **不联网**：脚本只使用 Python 标准库读取本机文件，没有任何网络请求代码，不上传、不回传任何数据。
+- **默认不联网**：脚本只使用 Python 标准库读取本机文件，没有任何网络请求代码，不上传、不回传任何数据。唯一例外是显式加 `--dumate-credits`：此时会用本机百度搭子客户端的登录 cookie 请求其官方用量接口，只取资源点数字，请求只发往该客户端本身登录的域名。
 - **不读正文**：只提取日志中的 token 数量、积分、时间戳、模型名等数值与标识字段，不解析、不保存对话内容。
 - **只读不写**：除主动导出 JSON 外，不修改、不删除任何日志文件。
 - **无厂商关联**：文中出现的 WorkBuddy、Codex CLI、Claude Code、Gemini CLI 等名称仅用于说明兼容范围，本项目与上述厂商无隶属、合作或授权关系，非官方产品。

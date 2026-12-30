@@ -20,10 +20,12 @@
     python usage_stats.py --interactive       # 表后循环下钻（回车看今日，x 退出）
     python usage_stats.py --only workbuddy,codex
     python usage_stats.py --full              # 忽略 mtime 预筛，扫描全部历史文件
+    python usage_stats.py --dumate-credits    # 联网补取百度搭子的官方资源点（积分）
 
 口径
     积分  取 providerData.rawUsage.credit（服务端返回的单次调用实扣值，
-          已按峰谷折扣计算，直接累加，不可再乘 0.5）。仅 WorkBuddy 有积分。
+          已按峰谷折扣计算，直接累加，不可再乘 0.5）。WorkBuddy 默认有积分；
+          百度搭子的资源点需加 --dumate-credits 联网获取，默认只统计 token。
     峰谷  周一至周五 09:00-12:00、14:00-18:00 为原价；其余时段（含周末）5 折。
           判定统一按 --tz 指定的时区（默认 UTC+8）。
     金额  按 deepseek-v4.1-flash 牌价折算（元/百万 token）：
@@ -31,20 +33,27 @@
           高峰系数 1.0、非高峰 0.5。这是横向可比用的统一基准，非实际扣费。
 
 依赖
-    Python 3.8+ 标准库，无需安装任何包，不联网。
+    Python 3.8+ 标准库，无需安装任何包。默认不联网；仅 --dumate-credits 会请求
+    百度搭子官方接口，且只发往其本机登录的同一域名。
 """
 
 import argparse
 import collections
 import datetime
+import glob
 import json
 import os
+import sqlite3
 import sys
 import time
 import unicodedata
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 WEEK = ['一', '二', '三', '四', '五', '六', '日']
+
+# 百度搭子客户端数据目录与资源点缓存（Windows）
+DUMATE_DIR = os.path.join(os.path.expanduser('~'), 'AppData', 'Roaming', 'qianfan-desktop-app')
+DUMATE_CR_CACHE = os.path.join(os.path.expanduser('~'), '.cache', 'dumate_points_daily.json')
 
 # deepseek-v4.1-flash 牌价（元 / 百万 token），作为统一折算基准
 IN_P = 2.0
@@ -356,6 +365,261 @@ def collect_codex(root, tz, cutoff=None):
 
 # ---------------------------------------------------------------- 通用解析器
 
+# ---------------------------------------------------------------- 百度搭子（DuMate）
+
+# 纯标准库 AES-256-GCM：只用于本地解密 auth.json 里的登录 cookie，供 --dumate-credits 调官方资源点接口
+_AES_SBOX = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+]
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36)
+
+
+def _xt(a):
+    a <<= 1
+    return (a ^ 0x1b) & 0xff if a & 0x100 else a
+
+
+def _aes_rks(k):
+    w = [list(k[i:i + 4]) for i in range(0, 32, 4)]
+    for i in range(8, 60):
+        t = list(w[i - 1])
+        if i % 8 == 0:
+            t = [_AES_SBOX[t[1]] ^ _AES_RCON[i // 8 - 1], _AES_SBOX[t[2]],
+                 _AES_SBOX[t[3]], _AES_SBOX[t[0]]]
+        elif i % 8 == 4:
+            t = [_AES_SBOX[b] for b in t]
+        w.append([w[i - 8][j] ^ t[j] for j in range(4)])
+    return [sum(w[4 * r:4 * r + 4], []) for r in range(15)]
+
+
+def _aes_block(block, rks):
+    st = [block[i] ^ rks[0][i] for i in range(16)]
+    for rnd in range(1, 15):
+        st = [_AES_SBOX[b] for b in st]
+        st = [st[0], st[5], st[10], st[15], st[4], st[9], st[14], st[3],
+              st[8], st[13], st[2], st[7], st[12], st[1], st[6], st[11]]
+        if rnd != 14:
+            cols = []
+            for c in range(4):
+                a0, a1, a2, a3 = st[4 * c:4 * c + 4]
+                t = a0 ^ a1 ^ a2 ^ a3
+                cols.extend([a0 ^ t ^ _xt(a0 ^ a1), a1 ^ t ^ _xt(a1 ^ a2),
+                             a2 ^ t ^ _xt(a2 ^ a3), a3 ^ t ^ _xt(a3 ^ a0)])
+            st = cols
+        st = [st[i] ^ rks[rnd][i] for i in range(16)]
+    return bytes(st)
+
+
+def _aesgcm_decrypt(key, iv, tag, ct):
+    import struct
+    rks = _aes_rks(key)
+    h = int.from_bytes(_aes_block(b'\x00' * 16, rks), 'big')
+    R = 0xe1000000000000000000000000000000
+
+    def mul(x, y):
+        z, v = 0, x
+        for i in range(128):
+            if (y >> (127 - i)) & 1:
+                z ^= v
+            v = (v >> 1) ^ R if (v & 1) else (v >> 1)
+        return z
+
+    data = ct + b'\x00' * ((16 - len(ct) % 16) % 16) + struct.pack('>QQ', 0, len(ct) * 8)
+    y = 0
+    for i in range(0, len(data), 16):
+        y = mul(y ^ int.from_bytes(data[i:i + 16], 'big'), h)
+    j0 = iv + b'\x00\x00\x00\x01'
+    s_tag = bytes(a ^ b for a, b in zip(y.to_bytes(16, 'big'), _aes_block(j0, rks)))
+    if s_tag != tag:
+        raise ValueError('gcm tag mismatch')
+    out = bytearray()
+    j0n = int.from_bytes(j0, 'big')
+    for i in range(0, len(ct), 16):
+        ks = _aes_block((j0n + 1 + i // 16).to_bytes(16, 'big'), rks)
+        out.extend(a ^ b for a, b in zip(ct[i:i + 16], ks))
+    return bytes(out)
+
+
+def _dumate_official_daily(root, date_strs, tz):
+    """调官方 credits/usage/analysis 接口，返回 {date: (total_cr, {modelId: (name, cr)})}。
+    只在 --dumate-credits 时调用；cookie 读不到或网络不通时返回已缓存的部分。"""
+    import base64
+    import urllib.request
+    import concurrent.futures
+    cache = {}
+    try:
+        with open(DUMATE_CR_CACHE, encoding='utf-8') as f:
+            cache = json.load(f)
+    except Exception:
+        pass
+
+    today = today_in(tz)
+    todo = [d for d in sorted(set(date_strs))
+            if d not in cache or d >= (today - datetime.timedelta(days=1)).strftime('%Y-%m-%d')]
+    if not todo:
+        return {d: (v['total'], v['models']) for d, v in cache.items() if d in set(date_strs)}
+
+    try:
+        with open(os.path.join(root, 'auth.json'), encoding='utf-8') as f:
+            auth = json.load(f)
+        with open(os.path.join(root, '.cookie-key'), 'rb') as f:
+            key = f.read()
+        raw = base64.b64decode(auth['cookies'])
+        plain = _aesgcm_decrypt(key, raw[:12], raw[12:28], raw[28:]).decode('utf-8')
+        cookies = json.loads(plain)
+        base = (auth.get('enterpriseApiBaseUrl') or 'https://neu.dumate.cn').rstrip('/')
+        host = base.split('://', 1)[-1].split('/')[0]
+        hdr = '; '.join('%s=%s' % (c['name'], c['value']) for c in cookies
+                        if host == c.get('domain', '').lstrip('.')
+                        or host.endswith('.' + c.get('domain', '').lstrip('.')))
+    except Exception:
+        return {d: (v['total'], v['models']) for d, v in cache.items() if d in set(date_strs)}
+    if not hdr:
+        return {d: (v['total'], v['models']) for d, v in cache.items() if d in set(date_strs)}
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _fetch_one(d):
+        dt0 = datetime.datetime.strptime(d, '%Y-%m-%d')
+        s = int(dt0.timestamp())
+        e = s + 86399
+        url = ('%s/api/dumate-enterprise/app/credits/usage/analysis?startAt=%d&endAt=%d'
+               % (base, s, e))
+        req = urllib.request.Request(url, headers={
+            'Cookie': hdr, 'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0'})
+        with opener.open(req, timeout=10) as resp:
+            obj = json.loads(resp.read().decode('utf-8'))
+        ms = {}
+        for m in obj.get('models') or []:
+            ms[m.get('modelId') or m.get('modelName') or 'unknown'] = (
+                m.get('modelName') or m.get('modelId') or 'unknown', float(m.get('credits') or 0))
+        return d, {'total': float(obj.get('totalCredits') or 0), 'models': ms,
+                   'ts': int(datetime.datetime.now().timestamp())}
+
+    def fetch(d):
+        try:
+            return _fetch_one(d)
+        except Exception:
+            return d, None      # 单日超时 / 断网按无数据处理，不拖垮整次统计
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+        for d, val in ex.map(fetch, todo):
+            if val is not None:
+                cache[d] = val
+    try:
+        os.makedirs(os.path.dirname(DUMATE_CR_CACHE), exist_ok=True)
+        with open(DUMATE_CR_CACHE, 'w', encoding='utf-8') as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+    return {d: (v['total'], v['models']) for d, v in cache.items() if d in set(date_strs)}
+
+
+def _dumate_label(mkey, is_gui, omods):
+    """本地 modelKey 对应到官方模型名；对不上时直接用 modelKey。"""
+    if is_gui:
+        for mid, (mname, _c) in omods.items():
+            if 'qwen' in mid.lower():
+                return '搭子·' + mname
+    if mkey in omods:
+        return '搭子·' + omods[mkey][0]
+    for mid, (mname, _c) in omods.items():
+        if mid.lower().startswith(mkey.lower().split('-')[0]):
+            return '搭子·' + mname
+    return '搭子·' + mkey
+
+
+def collect_dumate(root, tz, cutoff=None, credits=False):
+    """百度搭子：token 取本地 opencode.db 里 assistant 消息的 tokens 字段；
+    资源点（积分）仅在 credits=True 时调官方按天接口，否则只统计 token。"""
+    day = collections.defaultdict(blank_day)
+    dbs = sorted(glob.glob(os.path.join(
+        root, 'qianfan_desk_xdg', '*', 'data', 'opencode', 'opencode.db')))
+    rows = []
+    for db in dbs:
+        try:
+            con = sqlite3.connect('file:' + db.replace('\\', '/') + '?mode=ro', uri=True)
+            cur = con.execute('SELECT session_id, data FROM message WHERE time_deleted IS NULL')
+            for sid, djson in cur:
+                try:
+                    o = json.loads(djson)
+                except Exception:
+                    continue
+                if o.get('role') != 'assistant':
+                    continue
+                t = o.get('tokens') or {}
+                c = t.get('cache') or {}
+                inp0 = int(t.get('input') or 0)
+                hit = int(c.get('read') or 0)
+                wrt = int(c.get('write') or 0)
+                out = int(t.get('output') or 0)      # output 已含 reasoning
+                tt = int(t.get('total') or (inp0 + hit + out))
+                if tt <= 0:
+                    continue
+                ts = parse_ts((o.get('time') or {}).get('created'))
+                if not ts:
+                    continue
+                mkey = (o.get('modelSelection') or {}).get('modelKey') or o.get('modelID') or 'unknown'
+                is_gui = (o.get('modelID') == 'model-gui-use')
+                rows.append((ts, sid or '', tt, inp0 + hit, out, hit, wrt, mkey, is_gui))
+            con.close()
+        except Exception:
+            continue
+
+    by_day = collections.defaultdict(list)
+    for r in rows:
+        by_day[to_dt(r[0], tz).strftime('%Y-%m-%d')].append(r)
+    need_dates = set(by_day)
+    if credits:
+        t = today_in(tz)
+        need_dates |= {(t - datetime.timedelta(days=i)).strftime('%Y-%m-%d') for i in range(7)}
+        official = _dumate_official_daily(root, need_dates, tz)
+    else:
+        official = {}
+
+    for d, day_rows in by_day.items():
+        omods = (official.get(d) or (0.0, {}))[1]
+        for ts, sid, tt, inp, out, hit, wrt, mkey, is_gui in day_rows:
+            label = _dumate_label(mkey, is_gui, omods)
+            acc(day, d, to_dt(ts, tz), tt, inp, hit, out, wrt, 0.0, label, 'dm:' + sid)
+        r = day[d]
+        for mid, (mname, cr) in omods.items():
+            label = '搭子·' + mname
+            r['models'][label] += 0      # 纯服务端扣费的模型也出现在下钻里
+            r['cr'] += cr
+            r['mcredit'][label] += cr
+    # 只有服务端扣费、本地没有会话的日期也要出现
+    if credits:
+        for d, (tot_cr, omods) in official.items():
+            if d in day:
+                continue
+            r = day[d]
+            for mid, (mname, cr) in omods.items():
+                label = '搭子·' + mname
+                r['models'][label] += 0
+                r['cr'] += cr
+                r['mcredit'][label] += cr
+    for k in list(day.keys()):
+        if day[k]['tok'] == 0 and day[k]['cr'] == 0:
+            del day[k]
+    return day, len(dbs)
+
+
 def _extract_usage(obj):
     """在任意 JSON 结构里找最像 usage 的对象，返回 (usage, model, uid)。"""
     best = None   # (score, depth, usage, model)
@@ -485,8 +749,13 @@ def collect_generic(root, tz, cutoff=None):
 SOURCES = [
     {'id': 'workbuddy', 'name': 'WorkBuddy', 'kind': 'workbuddy',
      'path': '~/.workbuddy/projects', 'billing': '积分制 · 真实扣费'},
+    {'id': 'workbuddy_ai', 'name': 'WorkBuddy-ai', 'kind': 'workbuddy',
+     'path': '~/.workbuddy-ai/projects', 'billing': '积分制 · 真实扣费'},
     {'id': 'codex', 'name': 'Codex CLI', 'kind': 'codex',
      'path': '~/.codex/sessions', 'billing': '订阅制 · 不扣积分'},
+    {'id': 'dumate', 'name': '百度搭子', 'kind': 'dumate',
+     'path': '~/AppData/Roaming/qianfan-desktop-app',
+     'billing': '资源点 · 加 --dumate-credits 联网获取'},
     {'id': 'claude', 'name': 'Claude Code', 'kind': 'generic',
      'path': '~/.claude/projects', 'billing': '订阅制'},
     {'id': 'qoderwork', 'name': 'QoderWork', 'kind': 'generic',
@@ -509,6 +778,7 @@ SOURCES = [
 
 PARSERS = {'workbuddy': collect_workbuddy,
            'codex': collect_codex,
+           'dumate': collect_dumate,
            'generic': collect_generic}
 
 
@@ -534,23 +804,31 @@ def detect(paths, skip):
         s2 = dict(s)
         s2['root'] = root
         s2['ok'] = os.path.isdir(root)
-        s2['files'] = len(iter_files(root)) if s2['ok'] else 0
+        if s['kind'] == 'dumate':
+            s2['files'] = len(glob.glob(os.path.join(
+                root, 'qianfan_desk_xdg', '*', 'data', 'opencode', 'opencode.db'))) if s2['ok'] else 0
+        else:
+            s2['files'] = len(iter_files(root)) if s2['ok'] else 0
         out.append(s2)
     return out
 
 
-def load_all(sources, tz, cutoff=None):
+def load_all(sources, tz, cutoff=None, dumate_credits=False):
     data = {}
     for s in sources:
         if not s['ok']:
             data[s['id']] = collections.defaultdict(blank_day)
             continue
-        data[s['id']] = PARSERS[s['kind']](s['root'], tz, cutoff)[0]
+        if s['kind'] == 'dumate':
+            data[s['id']] = collect_dumate(s['root'], tz, cutoff, dumate_credits)[0]
+        else:
+            data[s['id']] = PARSERS[s['kind']](s['root'], tz, cutoff)[0]
     return data
 
 
 def merge(data, ids=None):
-    """合并多个平台的日账（token/命中率相加，积分只来自 WorkBuddy）。"""
+    """合并多个平台的日账（token/命中率相加；积分来自 WorkBuddy，以及开了
+    --dumate-credits 的百度搭子）。"""
     out = collections.defaultdict(blank_day)
     for k, days in data.items():
         if ids and k not in ids:
@@ -848,7 +1126,7 @@ def menu(sources, data, tz):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="多平台 AI 用量统计（WorkBuddy / Codex / Claude Code / 通用）")
+        description="多平台 AI 用量统计（WorkBuddy / Codex / 百度搭子 / Claude Code / 通用）")
     ap.add_argument('--days', type=int, default=7)
     ap.add_argument('--date', help='指定日模型分布：today / 1023 / 2025-03-13')
     ap.add_argument('--by-source', action='store_true', help='按平台对比')
@@ -861,7 +1139,11 @@ def main():
     ap.add_argument('--exclude', help='排除指定平台，逗号分隔')
     ap.add_argument('--config', help='配置文件路径，默认 ~/.ai-usage-stats.json')
     ap.add_argument('--projects', help='WorkBuddy 日志目录')
+    ap.add_argument('--projects-ai', help='WorkBuddy-ai（国际版）日志目录')
     ap.add_argument('--codex', help='Codex CLI 会话目录')
+    ap.add_argument('--dumate', help='百度搭子客户端数据目录')
+    ap.add_argument('--dumate-credits', action='store_true',
+                    help='联网补取百度搭子的官方资源点（需本机已登录；默认关闭，不联网）')
     ap.add_argument('--claude', help='Claude Code 日志目录')
     ap.add_argument('--tz', type=float, default=DEFAULT_TZ, help='峰谷判定时区，默认 8')
     args = ap.parse_args()
@@ -873,8 +1155,8 @@ def main():
     enable_ansi()
 
     paths = load_config(args.config)
-    for k, v in (('workbuddy', args.projects), ('codex', args.codex),
-                 ('claude', args.claude)):
+    for k, v in (('workbuddy', args.projects), ('workbuddy_ai', args.projects_ai),
+                 ('codex', args.codex), ('dumate', args.dumate), ('claude', args.claude)):
         if v:
             paths[k] = v
 
@@ -899,7 +1181,7 @@ def main():
                 pass
         cutoff = time.time() - span * 86400
 
-    data = load_all(sources, args.tz, cutoff)
+    data = load_all(sources, args.tz, cutoff, args.dumate_credits)
     days, today = date_list(args.days, args.tz)
 
     if args.menu:
