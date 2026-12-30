@@ -15,6 +15,7 @@
     python usage_stats.py --days 30           # 近 30 日
     python usage_stats.py --date today        # 今日各模型分布
     python usage_stats.py --by-source         # 按平台对比
+    python usage_stats.py --price             # 区间模型价格与命中率（默认近 30 日）
     python usage_stats.py --scan              # 数据源诊断（推荐首次运行）
     python usage_stats.py --json              # 机器可读
     python usage_stats.py --interactive       # 表后循环下钻（回车看今日，x 退出）
@@ -49,12 +50,12 @@ import sys
 import time
 import unicodedata
 
-VERSION = '1.3.0'
+VERSION = '1.4.0'
 WEEK = ['一', '二', '三', '四', '五', '六', '日']
 
 # 按天持久缓存：历史日期复用，当天每次刷新；--full 可强制重算所选日期
 DAILY_CACHE_PATH = os.path.join(os.path.expanduser('~'), '.cache', 'ai_usage_stats_daily.json')
-DAILY_CACHE_VERSION = 1
+DAILY_CACHE_VERSION = 2
 
 # 百度搭子客户端数据目录与资源点缓存（Windows）
 DUMATE_DIR = os.path.join(os.path.expanduser('~'), 'AppData', 'Roaming', 'qianfan-desktop-app')
@@ -72,6 +73,16 @@ CREDIT_YUAN = 60.0 / 7000   # 7000 积分 = 60 元
 COLS = (12, 4, 14, 8, 7, 10, 8, 8, 12)
 COLS_M = (26, 14, 10, 9, 8)
 COLS_S = (18, 30, 8, 9, 12, 18)
+COLS_P = (26, 12, 12, 12, 9, 14, 8)
+
+# 同一命中率下的每百万 token 积分基准（实测值）；未列出的模型按区间实际积分/Token 回退
+PRICE_PER_MILLION = {
+    'deepseek-v4.1-flash': 2.91,
+    'minimax-m4': 17.09,
+    'step-5': 21.27,
+    'glm-5.4': 44.76,
+}
+PRICE_BASE_MODEL = 'deepseek-v4.1-flash'
 
 # 通用解析器识别的字段（按优先级）
 USAGE_IN = ('input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens')
@@ -225,6 +236,7 @@ def blank_day():
     return {'tok': 0, 'turns': 0, 'sess': set(), 'cr': 0.0, 'inp': 0, 'hit': 0,
             'models': collections.Counter(), 'mcredit': collections.Counter(),
             'mhit': collections.Counter(), 'minp': collections.Counter(),
+            'mout': collections.Counter(),
             'pk': blank_seg(), 'op': blank_seg()}
 
 
@@ -249,6 +261,7 @@ def acc(day, d, dt, tok, inp, hit, out, wrt, cr, mdl, sid):
     r['mcredit'][mdl] += cr
     r['minp'][mdl] += inp
     r['mhit'][mdl] += hit
+    r['mout'][mdl] += out
 
 
 # ---------------------------------------------------------------- 按天缓存
@@ -261,7 +274,7 @@ def _encode_day(row):
     for key, value in row.items():
         if key == 'sess':
             out[key] = sorted(value)
-        elif key in ('models', 'mcredit', 'mhit', 'minp'):
+        elif key in ('models', 'mcredit', 'mhit', 'minp', 'mout'):
             out[key] = [[k, v] for k, v in value.items()]
         else:
             out[key] = value
@@ -275,7 +288,7 @@ def _decode_day(saved):
     for key, value in saved.items():
         if key == 'sess':
             row[key] = set(value)
-        elif key in ('models', 'mcredit', 'mhit', 'minp'):
+        elif key in ('models', 'mcredit', 'mhit', 'minp', 'mout'):
             row[key] = collections.Counter({k: v for k, v in value})
         else:
             row[key] = value
@@ -978,6 +991,7 @@ def merge(data, ids=None):
             o['mcredit'].update(r['mcredit'])
             o['mhit'].update(r['mhit'])
             o['minp'].update(r['minp'])
+            o['mout'].update(r.get('mout') or {})
             for seg in ('pk', 'op'):
                 for k2 in ('tok', 'inp', 'out', 'hit', 'wrt', 'cr', 'n'):
                     o[seg][k2] += r[seg][k2]
@@ -1106,6 +1120,68 @@ def print_models(merged, d):
           % (r['pk']['cr'], r['op']['cr'], r['op']['cr'] * 2))
 
 
+def price_rows(merged, days):
+    """按所选日期区间汇总各模型：命中、未命中、输出、命中率与同命中率单价。"""
+    stats = collections.defaultdict(
+        lambda: {'tok': 0, 'cr': 0.0, 'hit': 0, 'inp': 0, 'out': 0})
+    for d in days:
+        r = merged.get(d)
+        if not r:
+            continue
+        for m, tok in r['models'].items():
+            s = stats[m]
+            s['tok'] += tok
+            s['cr'] += r['mcredit'].get(m, 0.0)
+            s['hit'] += r['mhit'].get(m, 0)
+            s['inp'] += r['minp'].get(m, 0)
+            s['out'] += (r.get('mout') or {}).get(m, 0)
+    base = PRICE_PER_MILLION[PRICE_BASE_MODEL]
+    rows = []
+    tot_hit = tot_inp = 0
+    for m, s in stats.items():
+        hit, inp = s['hit'], s['inp']
+        miss = max(0, inp - hit)
+        tot_hit += hit
+        tot_inp += inp
+        unit = PRICE_PER_MILLION.get(str(m).lower())
+        if unit is None and s['tok'] and s['cr']:
+            unit = s['cr'] / s['tok'] * 1e6
+        rows.append({
+            'model': m,
+            'hit': hit,
+            'miss': miss,
+            'out': s['out'],
+            'hit_rate': (hit / inp) if inp else None,
+            'unit': unit,
+            'ratio': (unit / base) if unit is not None else None,
+        })
+    rows.sort(key=lambda x: (x['unit'] if x['unit'] is not None else float('inf'),
+                             str(x['model'])))
+    return rows, pct(tot_hit, tot_inp)
+
+
+def print_price(merged, days):
+    """区间模型价格与命中率：命中、未命中、输出、命中率、每百万 token 积分与倍率。"""
+    rows, hit_rate = price_rows(merged, days)
+    lo, hi = min(days), max(days)
+    print("\n【区间模型价格与命中率 · %s ~ %s】" % (lo, hi))
+    print(pad("模型", COLS_P[0], False) + pad("命中(万)", COLS_P[1])
+          + pad("未命中(万)", COLS_P[2]) + pad("输出(万)", COLS_P[3])
+          + pad("命中率", COLS_P[4]) + pad("分/百万", COLS_P[5]) + pad("倍率", COLS_P[6]))
+    for r in rows:
+        print(pad(r['model'], COLS_P[0], False)
+              + pad("%.2f" % (r['hit'] / 1e4), COLS_P[1])
+              + pad("%.2f" % (r['miss'] / 1e4), COLS_P[2])
+              + pad("%.2f" % (r['out'] / 1e4), COLS_P[3])
+              + pad(pct(r['hit'], r['hit'] + r['miss']), COLS_P[4])
+              + pad("%.2f" % r['unit'] if r['unit'] is not None else "—", COLS_P[5])
+              + pad("%.1f" % r['ratio'] if r['ratio'] is not None else "—", COLS_P[6]))
+    print("-" * sum(COLS_P))
+    print("  区间整体命中率 %s；分/百万为同一命中率下的积分单价，倍率以 %s 为 1.0。"
+          % (hit_rate, PRICE_BASE_MODEL))
+    print("  未列入基准表的模型按区间实际积分/Token 回退，无积分的平台显示“—”。")
+
+
 def print_by_source(data, sources, days):
     """按平台对比（近 N 日）。未检测到的平台在末尾汇总一行。"""
     print("\n【按平台对比 · 近 %d 日】" % len(days))
@@ -1194,6 +1270,7 @@ def emit_json(data, days, sources, tz):
             out['models'].append({
                 'date': d, 'model': m, 'tokens': v,
                 'credit': round(r['mcredit'].get(m, 0.0), 2),
+                'output': (r.get('mout') or {}).get(m, 0),
                 'hit_rate': round(r['mhit'].get(m, 0) / r['minp'][m], 4)
                 if r['minp'].get(m) else None,
             })
@@ -1229,7 +1306,8 @@ def menu(sources, data, tz):
         print("   1. 近 7 日汇总        2. 近 30 日汇总")
         print("   3. 今日模型分布        4. 按平台对比")
         print("   5. 查询指定日期        6. 导出 JSON")
-        print("   7. 数据源诊断          0. 退出")
+        print("   7. 数据源诊断          8. 区间模型价格与命中率（近 30 日）")
+        print("   0. 退出")
         try:
             ch = input(c("\n  请选择 > ", C.YE)).strip()
         except (EOFError, KeyboardInterrupt):
@@ -1264,6 +1342,9 @@ def menu(sources, data, tz):
             print("  已导出: %s" % path)
         elif ch == '7':
             print_scan(sources, data)
+        elif ch == '8':
+            days30, _ = date_list(30, tz)
+            print_price(merge(data), days30)
         else:
             print("  无效选项。")
 
@@ -1273,9 +1354,12 @@ def menu(sources, data, tz):
 def main():
     ap = argparse.ArgumentParser(
         description="多平台 AI 用量统计（WorkBuddy / Codex / 百度搭子 / Claude Code / 通用）")
-    ap.add_argument('--days', type=int, default=7)
+    ap.add_argument('--days', type=int, default=None,
+                    help='汇总天数，默认 7；配合 --price 时默认 30')
     ap.add_argument('--date', help='指定日模型分布：today / 1023 / 2025-03-13')
     ap.add_argument('--by-source', action='store_true', help='按平台对比')
+    ap.add_argument('--price', action='store_true',
+                    help='区间模型价格与命中率（命中/未命中/输出/分每百万/倍率），默认近 30 日')
     ap.add_argument('--scan', action='store_true', help='数据源诊断')
     ap.add_argument('--json', action='store_true', help='输出 JSON')
     ap.add_argument('--interactive', action='store_true', help='循环下钻（回车看今日，x 退出）')
@@ -1316,7 +1400,12 @@ def main():
 
     sources = detect(paths, skip)
 
-    days, today = date_list(args.days, args.tz)
+    span = args.days if args.days else (30 if args.price else 7)
+    to_menu = args.menu or (len(sys.argv) == 1 and sys.stdin.isatty()
+                            and sys.stdout.isatty())
+    if to_menu:
+        span = max(span, 30)     # 菜单里要看近 30 日与价格视图
+    days, today = date_list(span, args.tz)
     requested_dates = set(days)
     target_date = None
     if args.date:
@@ -1352,11 +1441,15 @@ def main():
         print_by_source(data, sources, days)
         return 0
 
+    if args.price:
+        print_price(merge(data), days)
+        return 0
+
     if args.json:
         emit_json(data, days, sources, args.tz)
         return 0
 
-    if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+    if to_menu:
         menu(sources, data, args.tz)
         return 0
 
